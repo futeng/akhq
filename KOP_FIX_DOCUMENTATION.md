@@ -44,6 +44,218 @@ Map<TopicPartition, OffsetAndTimestamp> begins = consumer.offsetsForTimes(startO
 - `beginningOffsets()` 在KoP上可能会hang住
 - 不能简单地切换到 `beginningOffsets()`
 
+## 深度分析：为什么传统Kafka可以，KoP不行？
+
+### offsetsForTimes(0L) 在不同实现中的行为差异
+
+| 维度 | 传统Kafka | KoP |
+|------|-----------|-----|
+| **API语义理解** | 宽松：timestamp=0被特殊处理 | 严格：timestamp=0就是查找1970-01-01的消息 |
+| **返回值** | 返回partition的第一条消息offset（即使timestamp>0） | 返回null（因为找不到timestamp=0的消息） |
+| **实现细节** | 可能有优化：0被视为"最早" | 严格按照时间戳查找 |
+| **结果** | ✅ beginOffset正确，消息数正确 | ❌ beginOffset=endOffset，消息数=0 |
+
+### 原代码逻辑推演（KoP场景）
+
+假设有一个topic，partition 0，有1000条消息：
+- **实际beginOffset**: 0
+- **实际endOffset**: 1000
+- **消息timestamp**: 都是2025年11月的，例如 `1732440360000`
+
+#### 原始代码（0.26.0版本）
+```java
+// 步骤1: 准备查询参数 - timestamp=0L
+Map<TopicPartition, Long> startOffsetsToSearch = collect.stream()
+    .map(p -> new AbstractMap.SimpleEntry<>(p, 0L))  // ← timestamp=0
+    .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
+
+// 步骤2: 调用offsetsForTimes查询
+Map<TopicPartition, OffsetAndTimestamp> begins = consumer.offsetsForTimes(startOffsetsToSearch);
+
+// 步骤3: 获取结束offset
+Map<TopicPartition, Long> ends = consumer.endOffsets(collect);
+
+// 步骤4: 构建返回结果（关键的三元表达式）
+return begins.entrySet().stream()
+    .collect(groupingBy(
+        o -> o.getKey().topic(),
+        mapping(
+            begin -> new Partition.Offsets(
+                begin.getKey().partition(),
+                // ↓↓↓ 关键：fallback逻辑 ↓↓↓
+                begin.getValue() != null ? begin.getValue().offset() : ends.get(begin.getKey()),
+                //     如果不是null         取offset                  否则用endOffset
+                ends.get(begin.getKey())
+            ),
+            toList()
+        )
+    ));
+```
+
+#### 逐步推演
+
+**步骤1: 查询timestamp=0的消息**
+```java
+startOffsetsToSearch = {
+    TopicPartition("my-topic", 0) -> 0L  // 查找timestamp=0的消息
+}
+```
+
+**步骤2: KoP执行offsetsForTimes(0L)**
+```
+KoP内部逻辑：
+- 查找partition 0中 timestamp=0 的消息
+- 扫描消息：
+  - offset 0: timestamp = 1732440360000 (2025年) ≠ 0
+  - offset 1: timestamp = 1732440360001 (2025年) ≠ 0
+  - ...
+  - offset 999: timestamp = 1732440360999 (2025年) ≠ 0
+- 结果：找不到任何timestamp=0的消息
+- 返回：null
+```
+
+结果：
+```java
+begins = {
+    TopicPartition("my-topic", 0) -> null  // ← 注意这里是null！
+}
+```
+
+**步骤3: 获取endOffset**
+```java
+ends = {
+    TopicPartition("my-topic", 0) -> 1000L
+}
+```
+
+**步骤4: 构建Partition.Offsets（关键！）**
+```java
+// 遍历begins的每个entry
+for (entry in begins.entrySet()) {
+    TopicPartition partition = entry.getKey();  // TopicPartition("my-topic", 0)
+    OffsetAndTimestamp value = entry.getValue(); // null ← 这里是null！
+    
+    // 三元表达式判断
+    long beginOffset = value != null ? value.offset() : ends.get(partition);
+    //                 ^^^^^^^^^^^^^^   ^^^^^^^^^^^^^^   ^^^^^^^^^^^^^^^^^^^
+    //                 false            (跳过)           1000L
+    //                                                   ↑↑↑ 执行这个分支！
+    
+    // 所以 beginOffset = 1000L （错误！应该是0）
+    
+    // 创建Partition.Offsets对象
+    new Partition.Offsets(
+        0,        // partition
+        1000L,    // beginOffset ← 错误！
+        1000L     // endOffset
+    )
+}
+```
+
+**步骤5: 计算消息数**
+```java
+// 在AKHQ前端或其他地方计算消息数
+messageCount = endOffset - beginOffset
+             = 1000 - 1000
+             = 0  ❌ 错误！实际应该是1000
+```
+
+### 完整流程图
+
+```
+KoP场景：
+┌─────────────────────────────────────────────────────────────┐
+│ Topic: my-topic, Partition: 0                               │
+│ 实际数据: offset 0-999, 共1000条消息                         │
+│ 消息timestamp: 都是2025年的 (1732440360000)                  │
+└─────────────────────────────────────────────────────────────┘
+                            ↓
+┌─────────────────────────────────────────────────────────────┐
+│ 步骤1: offsetsForTimes({partition0 -> 0L})                  │
+│ KoP查找: timestamp=0的消息                                   │
+│ 结果: 找不到 → 返回 null                                     │
+└─────────────────────────────────────────────────────────────┘
+                            ↓
+┌─────────────────────────────────────────────────────────────┐
+│ begins = {partition0 -> null}                               │
+│ ends   = {partition0 -> 1000}                               │
+└─────────────────────────────────────────────────────────────┘
+                            ↓
+┌─────────────────────────────────────────────────────────────┐
+│ 三元表达式:                                                  │
+│ begin.getValue() != null ? begin.getValue().offset()        │
+│                          : ends.get(begin.getKey())         │
+│                                                             │
+│ null != null ? (跳过) : 1000                                │
+│ ↓                                                           │
+│ beginOffset = 1000  ← 错误！应该是0                          │
+└─────────────────────────────────────────────────────────────┘
+                            ↓
+┌─────────────────────────────────────────────────────────────┐
+│ Partition.Offsets(partition=0, begin=1000, end=1000)        │
+│                                                             │
+│ 消息数 = 1000 - 1000 = 0  ❌                                │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### 为什么fallback逻辑在KoP上失效？
+
+**原代码的fallback逻辑假设**：
+- 如果`offsetsForTimes`返回null，说明**partition是空的**
+- 所以用`beginOffset = endOffset`表示空partition
+- 这样消息数 = 0 是正确的
+
+**但在KoP场景下**：
+- `offsetsForTimes(0L)`返回null，**不是因为partition空**
+- 而是因为**找不到timestamp=0的消息**（消息都是2025年的）
+- partition实际有1000条消息！
+- 用`beginOffset = endOffset`就错了
+
+**本质原因**：
+这是Kafka实现的"宽容性"与KoP"严格性"的差异：
+- Kafka可能对边界情况（如timestamp=0）做了优化处理，将其视为"查找最早的消息"
+- KoP严格按照协议语义实现，timestamp=0就是查找1970年的消息，不做额外假设
+- 原代码依赖了Kafka的这种"宽容性"，在KoP上失效
+
+### 我们的修复方案
+
+```java
+// 使用timestamp=1L（1970-01-01 00:00:00.001）
+Map<TopicPartition, Long> startOffsetsToSearch = collect.stream()
+    .map(p -> new AbstractMap.SimpleEntry<>(p, 1L))  // ← 改成1L
+    .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
+
+Map<TopicPartition, OffsetAndTimestamp> beginsWithTime = consumer.offsetsForTimes(startOffsetsToSearch);
+
+// 改进的null处理逻辑
+Map<TopicPartition, Long> begins = beginsWithTime.entrySet().stream()
+    .collect(Collectors.toMap(
+        Map.Entry::getKey,
+        e -> {
+            if (e.getValue() != null) {
+                // offsetsForTimes找到有效offset（正常情况）
+                return e.getValue().offset();
+            } else {
+                // 真正的空partition：没有任何数据
+                // 这时用endOffset作为beginOffset是正确的
+                return ends.get(e.getKey());
+            }
+        }
+    ));
+```
+
+**修复后的效果**：
+```
+KoP查找: timestamp >= 1 的第一条消息
+2025年的消息 (1732440360000) >= 1 ✓
+返回: OffsetAndTimestamp(offset=0, timestamp=1732440360000)
+
+结果：
+beginOffset = 0  ✓ 正确！
+endOffset = 1000
+消息数 = 1000 - 0 = 1000  ✓ 正确！
+```
+
 ## 解决方案
 
 ### 方案1：使用稳定的AKHQ版本
