@@ -166,15 +166,36 @@ abstract public class AbstractKafkaWrapper {
                         )
                         .collect(Collectors.toList());
 
-                    Map<TopicPartition, Long> startOffsetsToSearch = collect.stream().map(p ->
-                        new AbstractMap.SimpleEntry<>(p, 0L))
-                        .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
-
                     KafkaConsumer<byte[], byte[]> consumer = kafkaModule.getConsumer(clusterId);
-                    // KAFKA-7556: beginningOffsets always return 0. Use offsetsForTimes instead
-                    Map<TopicPartition, OffsetAndTimestamp> begins = consumer.offsetsForTimes(startOffsetsToSearch);
-
+                    
                     Map<TopicPartition, Long> ends = consumer.endOffsets(collect);
+                    
+                    // KAFKA-7556 workaround: beginningOffsets may return 0 or hang on some clusters (like KoP)
+                    // Use offsetsForTimes with earliest possible timestamp (1970-01-01) to find the first message
+                    // Note: We use 1L instead of 0L because some systems treat 0 specially
+                    Map<TopicPartition, Long> startOffsetsToSearch = collect.stream()
+                        .map(p -> new AbstractMap.SimpleEntry<>(p, 1L))
+                        .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
+                    
+                    Map<TopicPartition, OffsetAndTimestamp> beginsWithTime = consumer.offsetsForTimes(startOffsetsToSearch);
+                    
+                    // For partitions where offsetsForTimes returns null (no data or timestamp too early),
+                    // use endOffset as fallback to indicate empty partition
+                    Map<TopicPartition, Long> begins = beginsWithTime.entrySet().stream()
+                        .collect(Collectors.toMap(
+                            Map.Entry::getKey,
+                            e -> {
+                                if (e.getValue() != null) {
+                                    // offsetsForTimes found a valid offset
+                                    return e.getValue().offset();
+                                } else {
+                                    // No data at timestamp 0, use endOffset as begin
+                                    // This makes message count = 0, which is correct
+                                    return ends.get(e.getKey());
+                                }
+                            }
+                        ));
+                    
                     consumer.close();
 
                     return begins.entrySet().stream()
@@ -184,7 +205,7 @@ abstract public class AbstractKafkaWrapper {
                                 begin ->
                                     new Partition.Offsets(
                                         begin.getKey().partition(),
-                                        begin.getValue() != null ? begin.getValue().offset() : ends.get(begin.getKey()),
+                                        begin.getValue(),
                                         ends.get(begin.getKey())
                                     ),
                                 toList()
